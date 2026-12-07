@@ -11,6 +11,7 @@ var SHEET_RESULT = '辨識結果';
 var SHEET_STATS = '正確率統計';
 
 var DEFAULT_MODEL = 'gemini-flash-latest';
+var DEFAULT_FALLBACK_MODELS = 'gemini-flash-lite-latest'; // 主要模型忙碌時改用（逗號分隔，可設多個）
 var DEFAULT_INTERVAL_MS = 5000;        // 每張之間等待的時間（免費額度有每分鐘次數限制）
 var MAX_RUNTIME_MS = 5 * 60 * 1000;    // Apps Script 單次最多跑 6 分鐘，留 1 分鐘緩衝
 var MAX_FILE_BYTES = 14 * 1024 * 1024; // 超過這個大小的檔案不送出（Gemini 單次請求上限約 20MB）
@@ -54,6 +55,7 @@ function onOpen() {
     .addItem('⚙️ 初始設定', 'setupWizard')
     .addSeparator()
     .addItem('▶️ 辨識資料夾中的新檔案', 'processNewFiles')
+    .addItem('🔁 重新辨識失敗的列', 'reprocessFailedRows')
     .addItem('🔁 重新辨識選取的列', 'reprocessSelectedRows')
     .addItem('🔍 重新檢查重複', 'refreshDuplicates')
     .addSeparator()
@@ -228,9 +230,6 @@ function processNewFiles() {
 
 function reprocessSelectedRows() {
   var ui = SpreadsheetApp.getUi();
-  var apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
-  if (!apiKey) { ui.alert('請先執行「⚙️ 初始設定」。'); return; }
-
   var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_RESULT);
   if (!sh || SpreadsheetApp.getActiveSheet().getName() !== SHEET_RESULT) {
     ui.alert('請先在「' + SHEET_RESULT + '」工作表選取要重新辨識的列。');
@@ -240,35 +239,67 @@ function reprocessSelectedRows() {
   var first = Math.max(2, range.getRow());
   var last = range.getLastRow();
   if (last < first) { ui.alert('請選取資料列（不含標題列）。'); return; }
+  var rows = [];
+  for (var r = first; r <= last; r++) rows.push(r);
+  reprocessRows_(sh, rows);
+}
 
-  var start = Date.now();
-  var interval = getInterval_();
-  var count = 0;
-  for (var r = first; r <= last; r++) {
-    if (Date.now() - start > MAX_RUNTIME_MS) break;
-    var id = sh.getRange(r, COL['檔案ID']).getValue();
-    if (!id) continue;
-    if (count > 0 && interval > 0) Utilities.sleep(interval);
-    var file;
-    try {
-      file = DriveApp.getFileById(id);
-    } catch (e) {
-      sh.getRange(r, COL['自動檢核']).setValue('辨識失敗：找不到原始檔案');
-      continue;
-    }
-    writeRow_(sh, r, file, processFile_(file, apiKey));
-    count++;
-    SpreadsheetApp.flush();
+function reprocessFailedRows() {
+  var ui = SpreadsheetApp.getUi();
+  var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_RESULT);
+  if (!sh || sh.getLastRow() < 2) { ui.alert('還沒有辨識結果。'); return; }
+  var checks = sh.getRange(2, COL['自動檢核'], sh.getLastRow() - 1, 1).getValues();
+  var rows = [];
+  checks.forEach(function (c, i) { if (/^辨識失敗/.test(String(c[0]))) rows.push(i + 2); });
+  if (!rows.length) { ui.alert('沒有辨識失敗的列。'); return; }
+  reprocessRows_(sh, rows);
+}
+
+function reprocessRows_(sh, rows) {
+  var ui = SpreadsheetApp.getUi();
+  var apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  if (!apiKey) { ui.alert('請先執行「⚙️ 初始設定」。'); return; }
+
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) {
+    ui.alert('另一個辨識工作正在進行中，請稍後再試。');
+    return;
   }
-  refreshDuplicates(true);
-  ui.alert('重新辨識了 ' + count + ' 列。');
+  try {
+    var start = Date.now();
+    var interval = getInterval_();
+    var count = 0;
+    for (var i = 0; i < rows.length; i++) {
+      if (Date.now() - start > MAX_RUNTIME_MS) break;
+      var r = rows[i];
+      var id = sh.getRange(r, COL['檔案ID']).getValue();
+      if (!id) continue;
+      if (count > 0 && interval > 0) Utilities.sleep(interval);
+      var file;
+      try {
+        file = DriveApp.getFileById(id);
+      } catch (e) {
+        sh.getRange(r, COL['自動檢核']).setValue('辨識失敗：找不到原始檔案');
+        continue;
+      }
+      writeRow_(sh, r, file, processFile_(file, apiKey));
+      count++;
+      SpreadsheetApp.flush();
+    }
+    refreshDuplicates(true);
+    var left = rows.length - i;
+    ui.alert('重新辨識了 ' + count + ' 列。' +
+      (left > 0 ? '\n\n還有 ' + left + ' 列沒處理（超過單次執行時間），請再執行一次。' : ''));
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /**
  * 處理一個檔案，回傳 { data, error, hash }
  */
 function processFile_(file, apiKey) {
-  var out = { data: null, error: null, hash: '' };
+  var out = { data: null, error: null, hash: '', model: '' };
   try {
     var blob = file.getBlob();
     var bytes = blob.getBytes();
@@ -283,7 +314,9 @@ function processFile_(file, apiKey) {
       out.error = '檔案太大（' + Math.round(bytes.length / 1024 / 1024) + 'MB），請縮小後再上傳';
       return out;
     }
-    out.data = callGemini_(apiKey, mime, Utilities.base64Encode(bytes));
+    var r = callGemini_(apiKey, mime, Utilities.base64Encode(bytes));
+    out.data = r.data;
+    out.model = r.model;
   } catch (e) {
     out.error = String(e.message || e);
   }
@@ -356,10 +389,19 @@ var RESPONSE_SCHEMA = {
     'confidence', 'notes']
 };
 
+function getFallbackModels_() {
+  var v = PropertiesService.getScriptProperties().getProperty('GEMINI_FALLBACK_MODELS');
+  if (v === null) v = DEFAULT_FALLBACK_MODELS;
+  return v.split(',').map(function (m) { return m.trim(); })
+    .filter(function (m) { return m && m !== getModel_(); });
+}
+
+/**
+ * 呼叫 Gemini。主要模型忙碌（503）或超過次數（429）時，重試後改用備用模型。
+ * 回傳 { data, model }
+ */
 function callGemini_(apiKey, mimeType, base64Data) {
-  var url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
-    encodeURIComponent(getModel_()) + ':generateContent';
-  var payload = {
+  var payload = JSON.stringify({
     contents: [{
       role: 'user',
       parts: [
@@ -371,16 +413,33 @@ function callGemini_(apiKey, mimeType, base64Data) {
       responseMimeType: 'application/json',
       responseSchema: RESPONSE_SCHEMA
     }
-  };
+  });
+
+  var models = [getModel_()].concat(getFallbackModels_());
+  var lastError = null;
+  for (var m = 0; m < models.length; m++) {
+    try {
+      return { data: callGeminiModel_(apiKey, models[m], payload), model: models[m] };
+    } catch (e) {
+      lastError = e;
+      if (!e.retryable) throw e; // 金鑰錯誤等問題，換模型也沒用
+    }
+  }
+  throw lastError;
+}
+
+function callGeminiModel_(apiKey, model, payload) {
+  var url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
+    encodeURIComponent(model) + ':generateContent';
   var options = {
     method: 'post',
     contentType: 'application/json',
     headers: { 'x-goog-api-key': apiKey },
-    payload: JSON.stringify(payload),
+    payload: payload,
     muteHttpExceptions: true
   };
 
-  var waits = [10000, 30000, 60000];
+  var waits = [5000, 20000];
   for (var attempt = 0; ; attempt++) {
     var res = UrlFetchApp.fetch(url, options);
     var code = res.getResponseCode();
@@ -400,17 +459,21 @@ function callGemini_(apiKey, mimeType, base64Data) {
       return JSON.parse(text);
     }
 
-    // 429 = 超過次數限制；5xx = 對方暫時有問題 → 等一下再試
-    if ((code === 429 || code >= 500) && attempt < waits.length) {
+    // 429 = 超過次數限制；5xx = 對方暫時忙碌 → 等一下再試
+    var retryable = code === 429 || code >= 500;
+    if (retryable && attempt < waits.length) {
       Utilities.sleep(waits[attempt]);
       continue;
     }
     var msg = body;
     try { msg = JSON.parse(body).error.message; } catch (e) { /* 保留原文 */ }
     if (code === 400 && /API key/i.test(msg)) msg = 'API 金鑰無效，請重新執行「初始設定」。' + msg;
-    if (code === 404) msg = '找不到模型「' + getModel_() + '」，請檢查 GEMINI_MODEL 設定。' + msg;
+    if (code === 404) msg = '找不到模型「' + model + '」，請檢查模型名稱設定。' + msg;
     if (code === 429) msg = '超過 Gemini 免費額度或次數限制，請稍後再試。' + msg;
-    throw new Error('Gemini 錯誤 ' + code + '：' + String(msg).slice(0, 300));
+    if (code === 503) msg = 'Gemini 目前太忙，請稍後再試。' + msg;
+    var err = new Error('Gemini 錯誤 ' + code + '（' + model + '）：' + String(msg).slice(0, 300));
+    err.retryable = retryable || code === 404; // 模型不存在時也改用備用模型
+    throw err;
   }
 }
 
@@ -435,7 +498,7 @@ function writeRow_(sh, row, file, result) {
     d ? numOrBlank_(d.total_amount) : '',
     d ? formatItems(d.items) : '',
     d ? d.confidence : '',
-    d ? (d.notes || '') : '',
+    d ? notesWithModel_(d.notes, result.model) : '',
     checks.join('\n')
   ];
   sh.getRange(row, 1, 1, values.length).setValues([values]);
@@ -449,6 +512,14 @@ function writeRow_(sh, row, file, result) {
   // 「已核對」用勾選框（重新辨識時保留原本的勾選）
   var cb = sh.getRange(row, COL['已核對']);
   if (cb.getDataValidation() === null) cb.insertCheckboxes();
+}
+
+function notesWithModel_(notes, model) {
+  var s = notes || '';
+  if (model && model !== getModel_()) {
+    s = (s ? s + '\n' : '') + '（主要模型忙碌，改用 ' + model + ' 辨識）';
+  }
+  return s;
 }
 
 function numOrBlank_(n) {
